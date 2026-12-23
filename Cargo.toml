@@ -1,0 +1,15 @@
+[package]
+name = "salip"
+version = "0.1.0"
+edition = "2024"
+description = "Local reverse proxy that finds front-end bugs caused by out-of-order API responses"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"

@@ -1,0 +1,29 @@
+use std::io::{self, IsTerminal};
+
+use anyhow::Result;
+use clap::Parser;
+use salip::cli::{Cli, Command, RunArgs};
+use salip::proxy;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .with_target(false)
+        .init();
+
+    match Cli::parse().command {
+        Command::Run(args) => run(args).await,
+    }
+}
+
+async fn run(args: RunArgs) -> Result<()> {
+    let listener = proxy::bind(args.port).await?;
+    let address = listener.local_addr()?;
+    tracing::info!(
+        "listening on http://{address}, forwarding to {}",
+        args.target
+    );
+    proxy::serve(listener, args.target).await
+}
