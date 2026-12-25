@@ -1,7 +1,13 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use reqwest::Url;
+
+const DEFAULT_PORT: u16 = 4141;
+const DEFAULT_WINDOW: u64 = 400;
+const DEFAULT_MAX_WAIT: u64 = 5000;
+const DEFAULT_GAP: u64 = 30;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -16,6 +22,8 @@ pub enum Command {
     Run(RunArgs),
     #[command(about = "Start the proxy and hold the responses listed in a plan")]
     Replay(ReplayArgs),
+    #[command(about = "Run a test command with many seeds and save the smallest failing plan")]
+    Hunt(HuntArgs),
 }
 
 #[derive(Debug, Args)]
@@ -44,6 +52,36 @@ pub struct ReplayArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct HuntArgs {
+    #[command(flatten)]
+    pub proxy: ProxyArgs,
+
+    #[arg(
+        long,
+        default_value_t = 50,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Number of seeds to try, starting from 1"
+    )]
+    pub seeds: u64,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = "bug.json",
+        help = "File that receives the smallest failing plan"
+    )]
+    pub out: PathBuf,
+
+    #[arg(
+        last = true,
+        required = true,
+        value_name = "COMMAND",
+        help = "Test command, it receives the proxy address in SALIP_URL"
+    )]
+    pub command: Vec<OsString>,
+}
+
+#[derive(Debug, Args)]
 pub struct ProxyArgs {
     #[arg(
         long,
@@ -53,7 +91,7 @@ pub struct ProxyArgs {
     )]
     pub target: Url,
 
-    #[arg(long, default_value_t = 4141, help = "Local port the proxy listens on")]
+    #[arg(long, default_value_t = DEFAULT_PORT, help = "Local port the proxy listens on")]
     pub port: u16,
 
     #[arg(
@@ -68,7 +106,7 @@ pub struct ProxyArgs {
     #[arg(
         long,
         value_name = "MS",
-        default_value_t = 400,
+        default_value_t = DEFAULT_WINDOW,
         help = "Close a batch after this many milliseconds without a new request"
     )]
     pub window: u64,
@@ -76,7 +114,7 @@ pub struct ProxyArgs {
     #[arg(
         long,
         value_name = "MS",
-        default_value_t = 5000,
+        default_value_t = DEFAULT_MAX_WAIT,
         help = "Longest time in milliseconds a batch stays open, and then waits for responses"
     )]
     pub max_wait: u64,
@@ -84,10 +122,40 @@ pub struct ProxyArgs {
     #[arg(
         long,
         value_name = "MS",
-        default_value_t = 30,
+        default_value_t = DEFAULT_GAP,
         help = "Delay in milliseconds between released responses"
     )]
     pub gap: u64,
+}
+
+impl ProxyArgs {
+    pub fn replay_command(&self, plan: &Path) -> String {
+        let mut command = format!(
+            "salip replay --target {} --path {} --plan {}",
+            self.target,
+            quote(&self.path),
+            quote(&plan.display().to_string())
+        );
+        for (option, value, default) in [
+            ("--port", u64::from(self.port), u64::from(DEFAULT_PORT)),
+            ("--window", self.window, DEFAULT_WINDOW),
+            ("--max-wait", self.max_wait, DEFAULT_MAX_WAIT),
+            ("--gap", self.gap, DEFAULT_GAP),
+        ] {
+            if value != default {
+                command.push_str(&format!(" {option} {value}"));
+            }
+        }
+        command
+    }
+}
+
+fn quote(value: &str) -> String {
+    if value.contains(char::is_whitespace) {
+        format!("\"{value}\"")
+    } else {
+        value.to_string()
+    }
 }
 
 fn parse_path(value: &str) -> Result<String, String> {
@@ -170,6 +238,52 @@ mod tests {
     fn replay_requires_a_plan() {
         let result = Cli::try_parse_from(["salip", "replay", "--target", "http://localhost:3000"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn hunt_reads_command_after_separator() {
+        let Command::Hunt(args) = parse(&[
+            "hunt",
+            "--target",
+            "http://localhost:3000",
+            "--",
+            "npx",
+            "playwright",
+            "test",
+            "--retries=0",
+        ]) else {
+            panic!("expected the hunt command");
+        };
+        assert_eq!(args.seeds, 50);
+        assert_eq!(args.out, PathBuf::from("bug.json"));
+        assert_eq!(args.command, ["npx", "playwright", "test", "--retries=0"]);
+    }
+
+    #[test]
+    fn hunt_requires_a_command_and_a_seed() {
+        let base = ["salip", "hunt", "--target", "http://localhost:3000"];
+        let without_seeds = [&base[..], &["--seeds", "0", "--", "npx"]].concat();
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(Cli::try_parse_from(without_seeds).is_err());
+    }
+
+    #[test]
+    fn replay_command_includes_only_changed_options() {
+        let replay_command = |extra: &[&str]| {
+            let base = ["run", "--target", "http://localhost:3000"];
+            let Command::Run(args) = parse(&[&base[..], extra].concat()) else {
+                panic!("expected the run command");
+            };
+            args.proxy.replay_command(Path::new("my plans/bug.json"))
+        };
+        let expected =
+            "salip replay --target http://localhost:3000/ --path /api --plan \"my plans/bug.json\"";
+
+        assert_eq!(replay_command(&[]), expected);
+        assert_eq!(
+            replay_command(&["--window", "800", "--gap", "5"]),
+            format!("{expected} --window 800 --gap 5")
+        );
     }
 
     #[test]

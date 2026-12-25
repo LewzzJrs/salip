@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::plan::{HoldRule, RequestCounter};
 use crate::scheduler::{Scheduler, Timing};
@@ -29,11 +30,13 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "upgrade",
 ];
 
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub target: Url,
     pub path_prefix: String,
     pub timing: Timing,
     pub hold: HoldRule,
+    pub held_requests: Option<UnboundedSender<String>>,
 }
 
 struct ProxyState {
@@ -43,6 +46,7 @@ struct ProxyState {
     scheduler: Scheduler,
     counter: RequestCounter,
     hold: HoldRule,
+    held_requests: Option<UnboundedSender<String>>,
 }
 
 pub async fn bind(port: u16) -> Result<TcpListener> {
@@ -64,6 +68,7 @@ pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<()> {
         scheduler: Scheduler::new(config.timing),
         counter: RequestCounter::default(),
         hold: config.hold,
+        held_requests: config.held_requests,
     };
     let router = Router::new().fallback(handle).with_state(Arc::new(state));
 
@@ -83,6 +88,9 @@ async fn handle(State(state): State<Arc<ProxyState>>, request: Request) -> Respo
 
     let identity = state.counter.identify(request.method(), request.uri());
     let hold = state.hold.should_hold(&identity);
+    if hold && let Some(held_requests) = &state.held_requests {
+        let _ = held_requests.send(identity.clone());
+    }
     let ticket = state.scheduler.join(identity, hold);
 
     let response = match forward(&state, request).await {

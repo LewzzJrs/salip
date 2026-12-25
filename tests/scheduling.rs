@@ -47,6 +47,7 @@ async fn start_proxy(upstream: SocketAddr, timing: Timing, hold: HoldRule) -> St
         path_prefix: "/api".to_string(),
         timing,
         hold,
+        held_requests: None,
     };
     tokio::spawn(proxy::serve(listener, config));
     format!("http://{address}")
@@ -273,7 +274,7 @@ fn replay_fails_when_the_plan_is_missing() {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("could not read plan missing-plan.json"));
 }

@@ -33,6 +33,7 @@ async fn start_proxy(upstream: SocketAddr) -> String {
             gap: Duration::from_millis(5),
         },
         hold: HoldRule::Nothing,
+        held_requests: None,
     };
     tokio::spawn(proxy::serve(listener, config));
     format!("http://{address}")

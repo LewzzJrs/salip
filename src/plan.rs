@@ -14,6 +14,7 @@ pub struct RequestCounter {
     counts: Mutex<HashMap<String, usize>>,
 }
 
+#[derive(Clone)]
 pub enum HoldRule {
     Nothing,
     Seed(u64),
