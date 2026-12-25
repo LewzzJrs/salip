@@ -1,4 +1,4 @@
-use std::env::{self, consts::EXE_SUFFIX};
+use std::env::consts::EXE_SUFFIX;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -58,10 +58,8 @@ impl Drop for Server {
 }
 
 pub fn example_path(name: &str) -> PathBuf {
-    let test_binary = env::current_exe().unwrap();
-    let profile_directory = test_binary.parent().and_then(Path::parent).unwrap();
-    let path = profile_directory
-        .join("examples")
+    let path = Path::new(env!("CARGO_BIN_EXE_salip"))
+        .with_file_name("examples")
         .join(format!("{name}{EXE_SUFFIX}"));
     assert!(path.exists(), "run cargo build --examples first");
     path
