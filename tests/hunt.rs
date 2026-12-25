@@ -50,6 +50,7 @@ fn hunt_finds_the_demo_bug_and_keeps_only_the_older_search() {
     assert!(result.stdout.contains("GET /api/search?q=ban #1"));
     assert!(result.stdout.contains("salip replay --target"));
     assert!(result.stderr.contains("check it for private data"));
+    assert!(!result.stderr.contains("check that it uses SALIP_URL"));
     let expected = BTreeSet::from(["GET /api/search?q=ban #1".to_string()]);
     assert_eq!(Plan::load(&out).unwrap().hold, expected);
 
@@ -75,7 +76,7 @@ fn hunt_stops_when_the_command_fails_without_holds() {
 }
 
 #[test]
-fn hunt_reports_when_no_bug_is_found() {
+fn hunt_warns_when_the_command_never_calls_salip() {
     let out = plan_path("hunt-clean");
     let command = [env!("CARGO_BIN_EXE_salip"), "--version"].map(OsStr::new);
 
@@ -83,6 +84,7 @@ fn hunt_reports_when_no_bug_is_found() {
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     assert!(result.stdout.contains("no bug found with 2 seeds"));
+    assert!(result.stderr.contains("check that it uses SALIP_URL"));
     assert!(!out.exists());
 }
 

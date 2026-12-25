@@ -95,7 +95,7 @@ async fn shrink(
 }
 
 async fn run_attempt(config: &HuntConfig, hold: HoldRule) -> Result<Attempt> {
-    let shows_output = matches!(hold, HoldRule::Nothing);
+    let is_baseline = matches!(hold, HoldRule::Nothing);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let listener = proxy::bind(config.port).await?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -103,7 +103,7 @@ async fn run_attempt(config: &HuntConfig, hold: HoldRule) -> Result<Attempt> {
         listener,
         ProxyConfig {
             hold,
-            held_requests: Some(sender),
+            request_log: Some(sender),
             ..config.proxy.clone()
         },
     );
@@ -114,7 +114,7 @@ async fn run_attempt(config: &HuntConfig, hold: HoldRule) -> Result<Attempt> {
         .env("SALIP_URL", url)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    if !shows_output {
+    if !is_baseline {
         command.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
@@ -127,9 +127,18 @@ async fn run_attempt(config: &HuntConfig, hold: HoldRule) -> Result<Attempt> {
         }
     };
 
+    if is_baseline && receiver.is_empty() {
+        tracing::warn!(
+            "the command sent no request to salip with a path starting with {}, check that it uses SALIP_URL",
+            config.proxy.path_prefix
+        );
+    }
+
     let mut held = BTreeSet::new();
-    while let Ok(identity) = receiver.try_recv() {
-        held.insert(identity);
+    while let Ok(request) = receiver.try_recv() {
+        if request.hold {
+            held.insert(request.identity);
+        }
     }
     Ok(Attempt {
         failed: !status.success(),

@@ -47,7 +47,7 @@ async fn start_proxy(upstream: SocketAddr, timing: Timing, hold: HoldRule) -> St
         path_prefix: "/api".to_string(),
         timing,
         hold,
-        held_requests: None,
+        request_log: None,
     };
     tokio::spawn(proxy::serve(listener, config));
     format!("http://{address}")

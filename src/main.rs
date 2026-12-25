@@ -106,6 +106,6 @@ fn proxy_config(args: ProxyArgs, hold: HoldRule) -> ProxyConfig {
             gap: Duration::from_millis(args.gap),
         },
         hold,
-        held_requests: None,
+        request_log: None,
     }
 }
