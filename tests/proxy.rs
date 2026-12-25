@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -8,7 +9,8 @@ use axum::response::AppendHeaders;
 use axum::routing::any;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
-use salip::proxy;
+use salip::proxy::{self, ProxyConfig};
+use salip::scheduler::Timing;
 use tokio::net::TcpListener;
 
 async fn start_upstream(router: Router) -> SocketAddr {
@@ -21,8 +23,17 @@ async fn start_upstream(router: Router) -> SocketAddr {
 async fn start_proxy(upstream: SocketAddr) -> String {
     let listener = proxy::bind(0).await.unwrap();
     let address = listener.local_addr().unwrap();
-    let target = Url::parse(&format!("http://{upstream}")).unwrap();
-    tokio::spawn(proxy::serve(listener, target));
+    let config = ProxyConfig {
+        target: Url::parse(&format!("http://{upstream}")).unwrap(),
+        path_prefix: "/api".to_string(),
+        timing: Timing {
+            window: Duration::from_millis(20),
+            max_wait: Duration::from_secs(5),
+            gap: Duration::from_millis(5),
+        },
+        hold: |_| false,
+    };
+    tokio::spawn(proxy::serve(listener, config));
     format!("http://{address}")
 }
 

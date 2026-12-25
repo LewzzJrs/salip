@@ -4,12 +4,16 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::{self, Body};
 use axum::extract::{Request, State};
-use axum::http::header::{CONNECTION, HOST};
-use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
+use axum::http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use tokio::net::TcpListener;
+
+use crate::scheduler::{Scheduler, Timing};
+
+const EVENT_STREAM: &str = "text/event-stream";
 
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
@@ -23,10 +27,22 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "upgrade",
 ];
 
+pub type HoldRule = fn(&str) -> bool;
+
+pub struct ProxyConfig {
+    pub target: Url,
+    pub path_prefix: String,
+    pub timing: Timing,
+    pub hold: HoldRule,
+}
+
 #[derive(Clone)]
 struct ProxyState {
     client: Client,
     target: Url,
+    path_prefix: String,
+    scheduler: Scheduler,
+    hold: HoldRule,
 }
 
 pub async fn bind(port: u16) -> Result<TcpListener> {
@@ -35,64 +51,102 @@ pub async fn bind(port: u16) -> Result<TcpListener> {
         .with_context(|| format!("could not listen on 127.0.0.1:{port}"))
 }
 
-pub async fn serve(listener: TcpListener, target: Url) -> Result<()> {
+pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<()> {
     let client = Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         .build()
         .context("could not create the HTTP client")?;
-    let router = Router::new()
-        .fallback(forward)
-        .with_state(ProxyState { client, target });
+    let state = ProxyState {
+        client,
+        target: config.target,
+        path_prefix: config.path_prefix,
+        scheduler: Scheduler::new(config.timing),
+        hold: config.hold,
+    };
+    let router = Router::new().fallback(handle).with_state(state);
 
     axum::serve(listener, router)
         .await
         .context("proxy server stopped unexpectedly")
 }
 
-async fn forward(State(state): State<ProxyState>, request: Request) -> Response {
-    let (parts, request_body) = request.into_parts();
-    let method = parts.method;
-    let uri = parts.uri;
-    tracing::info!("request {method} {uri}");
+async fn handle(State(state): State<ProxyState>, request: Request) -> Response {
+    let label = format!("{} {}", request.method(), request.uri());
 
-    let body_bytes = match body::to_bytes(request_body, usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!("could not read request body for {method} {uri}: {error}");
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("salip could not read the request body: {error}\n"),
-            )
-                .into_response();
+    if !is_schedulable(&state.path_prefix, &request) {
+        tracing::info!("passed through {label}");
+        return match forward(&state, request).await {
+            Ok(upstream_response) => stream_response(upstream_response),
+            Err(error_response) => error_response,
+        };
+    }
+
+    let hold = (state.hold)(&label);
+    let ticket = state.scheduler.join(label, hold);
+
+    let response = match forward(&state, request).await {
+        Ok(upstream_response) if is_event_stream(upstream_response.headers()) => {
+            return stream_response(upstream_response);
         }
+        Ok(upstream_response) => buffer_response(&state.target, upstream_response).await,
+        Err(error_response) => error_response,
     };
+
+    ticket.wait_for_turn().await;
+    response
+}
+
+fn is_schedulable(path_prefix: &str, request: &Request) -> bool {
+    let wants_event_stream = request
+        .headers()
+        .get(ACCEPT)
+        .is_some_and(|accept| accept == EVENT_STREAM);
+
+    request.uri().path().starts_with(path_prefix)
+        && request.method() != Method::OPTIONS
+        && !wants_event_stream
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(EVENT_STREAM))
+}
+
+async fn forward(state: &ProxyState, request: Request) -> Result<reqwest::Response, Response> {
+    let (parts, request_body) = request.into_parts();
+
+    let body_bytes = body::to_bytes(request_body, usize::MAX)
+        .await
+        .map_err(|error| {
+            let message = format!("salip could not read the request body: {error}");
+            error_response(StatusCode::BAD_REQUEST, message)
+        })?;
 
     let mut headers = parts.headers;
     remove_hop_by_hop_headers(&mut headers);
     headers.remove(HOST);
 
-    let result = state
+    state
         .client
-        .request(method.clone(), upstream_url(&state.target, &uri))
+        .request(parts.method, upstream_url(&state.target, &parts.uri))
         .headers(headers)
         .body(body_bytes)
         .send()
-        .await;
-
-    match result {
-        Ok(upstream_response) => {
-            let status = upstream_response.status();
-            tracing::info!("response {status} {method} {uri}");
-            into_client_response(upstream_response)
-        }
-        Err(error) => {
+        .await
+        .map_err(|error| {
             let reason = anyhow::Error::new(error.without_url());
             let message = format!("salip could not reach {}: {reason:#}", state.target);
-            tracing::error!("{message}");
-            (StatusCode::BAD_GATEWAY, format!("{message}\n")).into_response()
-        }
-    }
+            error_response(StatusCode::BAD_GATEWAY, message)
+        })
+}
+
+fn error_response(status: StatusCode, message: String) -> Response {
+    tracing::error!("{message}");
+    (status, format!("{message}\n")).into_response()
 }
 
 fn upstream_url(target: &Url, uri: &Uri) -> Url {
@@ -102,12 +156,30 @@ fn upstream_url(target: &Url, uri: &Uri) -> Url {
     url
 }
 
-fn into_client_response(upstream_response: reqwest::Response) -> Response {
+fn stream_response(upstream_response: reqwest::Response) -> Response {
     let status = upstream_response.status();
-    let mut headers = upstream_response.headers().clone();
-    remove_hop_by_hop_headers(&mut headers);
+    let headers = upstream_response.headers().clone();
+    let body = Body::new(reqwest::Body::from(upstream_response));
+    build_response(status, headers, body)
+}
 
-    let mut response = Response::new(Body::new(reqwest::Body::from(upstream_response)));
+async fn buffer_response(target: &Url, upstream_response: reqwest::Response) -> Response {
+    let status = upstream_response.status();
+    let headers = upstream_response.headers().clone();
+
+    match upstream_response.bytes().await {
+        Ok(bytes) => build_response(status, headers, Body::from(bytes)),
+        Err(error) => {
+            let reason = anyhow::Error::new(error.without_url());
+            let message = format!("salip lost the response from {target}: {reason:#}");
+            error_response(StatusCode::BAD_GATEWAY, message)
+        }
+    }
+}
+
+fn build_response(status: StatusCode, mut headers: HeaderMap, body: Body) -> Response {
+    remove_hop_by_hop_headers(&mut headers);
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response

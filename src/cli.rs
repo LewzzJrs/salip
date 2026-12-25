@@ -26,6 +26,47 @@ pub struct RunArgs {
 
     #[arg(long, default_value_t = 4141, help = "Local port the proxy listens on")]
     pub port: u16,
+
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        default_value = "/api",
+        value_parser = parse_path,
+        help = "Only requests whose path starts with this prefix are scheduled"
+    )]
+    pub path: String,
+
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 400,
+        help = "Close a batch after this many milliseconds without a new request"
+    )]
+    pub window: u64,
+
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 5000,
+        help = "Longest time in milliseconds a batch stays open, and then waits for responses"
+    )]
+    pub max_wait: u64,
+
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 30,
+        help = "Delay in milliseconds between released responses"
+    )]
+    pub gap: u64,
+}
+
+fn parse_path(value: &str) -> Result<String, String> {
+    if value.starts_with('/') {
+        Ok(value.to_string())
+    } else {
+        Err("path must start with /".to_string())
+    }
 }
 
 fn parse_target(value: &str) -> Result<Url, String> {
@@ -47,13 +88,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn run_uses_default_port() {
+    fn run_uses_defaults() {
         let cli = Cli::try_parse_from(["salip", "run", "--target", "http://localhost:3000"])
             .expect("arguments should parse");
 
         let Command::Run(args) = cli.command;
         assert_eq!(args.port, 4141);
         assert_eq!(args.target.as_str(), "http://localhost:3000/");
+        assert_eq!(args.path, "/api");
+        assert_eq!((args.window, args.max_wait, args.gap), (400, 5000, 30));
     }
 
     #[test]
@@ -70,6 +113,11 @@ mod tests {
 
         let Command::Run(args) = cli.command;
         assert_eq!(args.port, 5000);
+    }
+
+    #[test]
+    fn path_without_leading_slash_is_rejected() {
+        assert_eq!(parse_path("api").unwrap_err(), "path must start with /");
     }
 
     #[test]
