@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 use reqwest::Url;
 
@@ -10,12 +12,39 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    #[command(about = "Start the proxy and forward requests to the target")]
+    #[command(about = "Start the proxy and hold responses chosen by a seed")]
     Run(RunArgs),
+    #[command(about = "Start the proxy and hold the responses listed in a plan")]
+    Replay(ReplayArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    #[command(flatten)]
+    pub proxy: ProxyArgs,
+
+    #[arg(
+        long,
+        help = "Seed that decides which responses are held, nothing is held without it"
+    )]
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    #[command(flatten)]
+    pub proxy: ProxyArgs,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Plan file that lists the held requests"
+    )]
+    pub plan: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ProxyArgs {
     #[arg(
         long,
         value_name = "URL",
@@ -87,32 +116,60 @@ fn parse_target(value: &str) -> Result<Url, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn run_uses_defaults() {
-        let cli = Cli::try_parse_from(["salip", "run", "--target", "http://localhost:3000"])
-            .expect("arguments should parse");
-
-        let Command::Run(args) = cli.command;
-        assert_eq!(args.port, 4141);
-        assert_eq!(args.target.as_str(), "http://localhost:3000/");
-        assert_eq!(args.path, "/api");
-        assert_eq!((args.window, args.max_wait, args.gap), (400, 5000, 30));
+    fn parse(arguments: &[&str]) -> Command {
+        Cli::try_parse_from([&["salip"], arguments].concat())
+            .expect("arguments should parse")
+            .command
     }
 
     #[test]
-    fn run_accepts_custom_port() {
-        let cli = Cli::try_parse_from([
-            "salip",
+    fn run_uses_defaults() {
+        let Command::Run(args) = parse(&["run", "--target", "http://localhost:3000"]) else {
+            panic!("expected the run command");
+        };
+        let proxy = args.proxy;
+        assert_eq!(args.seed, None);
+        assert_eq!(proxy.port, 4141);
+        assert_eq!(proxy.target.as_str(), "http://localhost:3000/");
+        assert_eq!(proxy.path, "/api");
+        assert_eq!((proxy.window, proxy.max_wait, proxy.gap), (400, 5000, 30));
+    }
+
+    #[test]
+    fn run_accepts_port_and_seed() {
+        let Command::Run(args) = parse(&[
             "run",
             "--target",
             "https://example.com",
             "--port",
             "5000",
-        ])
-        .expect("arguments should parse");
+            "--seed",
+            "42",
+        ]) else {
+            panic!("expected the run command");
+        };
+        assert_eq!(args.proxy.port, 5000);
+        assert_eq!(args.seed, Some(42));
+    }
 
-        let Command::Run(args) = cli.command;
-        assert_eq!(args.port, 5000);
+    #[test]
+    fn replay_reads_plan_path() {
+        let Command::Replay(args) = parse(&[
+            "replay",
+            "--target",
+            "http://localhost:3000",
+            "--plan",
+            "bug.json",
+        ]) else {
+            panic!("expected the replay command");
+        };
+        assert_eq!(args.plan, PathBuf::from("bug.json"));
+    }
+
+    #[test]
+    fn replay_requires_a_plan() {
+        let result = Cli::try_parse_from(["salip", "replay", "--target", "http://localhost:3000"]);
+        assert!(result.is_err());
     }
 
     #[test]

@@ -89,7 +89,7 @@ impl Scheduler {
             label: label.clone(),
             events: batch.events.clone(),
         };
-        tracing::info!("batch {}: arrived #{} {label}", ticket.batch, ticket.id);
+        tracing::info!("batch {}: arrived {label}", ticket.batch);
 
         let entry = Entry {
             id: ticket.id,
@@ -129,12 +129,7 @@ impl Ticket {
         });
 
         if released.await.is_err() {
-            tracing::info!(
-                "batch {}: released late #{} {}",
-                self.batch,
-                self.id,
-                self.label
-            );
+            tracing::info!("batch {}: released late {}", self.batch, self.label);
         }
     }
 }
@@ -200,10 +195,9 @@ impl Batch {
         for entry in release_order(self.entries) {
             let Some(release) = entry.release else {
                 tracing::warn!(
-                    "batch {}: no response after {} ms, continuing without #{} {}",
+                    "batch {}: no response after {} ms, continuing without {}",
                     self.number,
                     self.timing.max_wait.as_millis(),
-                    entry.id,
                     entry.label
                 );
                 continue;
@@ -218,12 +212,7 @@ impl Batch {
             if release.send(()).is_ok() {
                 released_any = true;
                 let note = if entry.hold { " (held)" } else { "" };
-                tracing::info!(
-                    "batch {}: released #{} {}{note}",
-                    self.number,
-                    entry.id,
-                    entry.label
-                );
+                tracing::info!("batch {}: released {}{note}", self.number, entry.label);
             }
         }
     }
@@ -239,7 +228,7 @@ impl Batch {
             Event::Left { id } => {
                 if let Some(index) = self.entries.iter().position(|entry| entry.id == id) {
                     let entry = self.entries.remove(index);
-                    tracing::info!("batch {}: removed #{id} {}", self.number, entry.label);
+                    tracing::info!("batch {}: removed {}", self.number, entry.label);
                 }
             }
         }

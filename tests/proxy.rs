@@ -9,6 +9,7 @@ use axum::response::AppendHeaders;
 use axum::routing::any;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
+use salip::plan::HoldRule;
 use salip::proxy::{self, ProxyConfig};
 use salip::scheduler::Timing;
 use tokio::net::TcpListener;
@@ -31,7 +32,7 @@ async fn start_proxy(upstream: SocketAddr) -> String {
             max_wait: Duration::from_secs(5),
             gap: Duration::from_millis(5),
         },
-        hold: |_| false,
+        hold: HoldRule::Nothing,
     };
     tokio::spawn(proxy::serve(listener, config));
     format!("http://{address}")

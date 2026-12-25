@@ -1,4 +1,5 @@
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -11,6 +12,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use tokio::net::TcpListener;
 
+use crate::plan::{HoldRule, RequestCounter};
 use crate::scheduler::{Scheduler, Timing};
 
 const EVENT_STREAM: &str = "text/event-stream";
@@ -27,8 +29,6 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "upgrade",
 ];
 
-pub type HoldRule = fn(&str) -> bool;
-
 pub struct ProxyConfig {
     pub target: Url,
     pub path_prefix: String,
@@ -36,12 +36,12 @@ pub struct ProxyConfig {
     pub hold: HoldRule,
 }
 
-#[derive(Clone)]
 struct ProxyState {
     client: Client,
     target: Url,
     path_prefix: String,
     scheduler: Scheduler,
+    counter: RequestCounter,
     hold: HoldRule,
 }
 
@@ -62,28 +62,28 @@ pub async fn serve(listener: TcpListener, config: ProxyConfig) -> Result<()> {
         target: config.target,
         path_prefix: config.path_prefix,
         scheduler: Scheduler::new(config.timing),
+        counter: RequestCounter::default(),
         hold: config.hold,
     };
-    let router = Router::new().fallback(handle).with_state(state);
+    let router = Router::new().fallback(handle).with_state(Arc::new(state));
 
     axum::serve(listener, router)
         .await
         .context("proxy server stopped unexpectedly")
 }
 
-async fn handle(State(state): State<ProxyState>, request: Request) -> Response {
-    let label = format!("{} {}", request.method(), request.uri());
-
+async fn handle(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
     if !is_schedulable(&state.path_prefix, &request) {
-        tracing::info!("passed through {label}");
+        tracing::info!("passed through {} {}", request.method(), request.uri());
         return match forward(&state, request).await {
             Ok(upstream_response) => stream_response(upstream_response),
             Err(error_response) => error_response,
         };
     }
 
-    let hold = (state.hold)(&label);
-    let ticket = state.scheduler.join(label, hold);
+    let identity = state.counter.identify(request.method(), request.uri());
+    let hold = state.hold.should_hold(&identity);
+    let ticket = state.scheduler.join(identity, hold);
 
     let response = match forward(&state, request).await {
         Ok(upstream_response) if is_event_stream(upstream_response.headers()) => {

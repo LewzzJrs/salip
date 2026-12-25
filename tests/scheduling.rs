@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +11,8 @@ use axum::extract::Query;
 use axum::http::header::CONTENT_TYPE;
 use axum::routing::{any, get};
 use reqwest::{Client, Method, Url};
-use salip::proxy::{self, HoldRule, ProxyConfig};
+use salip::plan::{HoldRule, Plan};
+use salip::proxy::{self, ProxyConfig};
 use salip::scheduler::Timing;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -50,6 +52,11 @@ async fn start_proxy(upstream: SocketAddr, timing: Timing, hold: HoldRule) -> St
     format!("http://{address}")
 }
 
+fn hold_plan(identities: &[&str]) -> HoldRule {
+    let hold: BTreeSet<String> = identities.iter().map(ToString::to_string).collect();
+    HoldRule::Plan(Plan::new(hold))
+}
+
 fn test_client() -> Client {
     Client::builder().no_proxy().build().unwrap()
 }
@@ -87,7 +94,12 @@ impl Received {
 #[tokio::test]
 async fn held_response_arrives_after_newer_response() {
     let upstream = start_upstream(search_router()).await;
-    let proxy_url = start_proxy(upstream, QUICK_BATCH, |label| label.ends_with("q=ban")).await;
+    let proxy_url = start_proxy(
+        upstream,
+        QUICK_BATCH,
+        hold_plan(&["GET /api/search?q=ban #1"]),
+    )
+    .await;
     let received = Received::default();
 
     let first = received.fetch(format!("{proxy_url}/api/search?q=ban"));
@@ -102,7 +114,7 @@ async fn held_response_arrives_after_newer_response() {
 #[tokio::test]
 async fn responses_follow_arrival_order_without_holds() {
     let upstream = start_upstream(search_router()).await;
-    let proxy_url = start_proxy(upstream, QUICK_BATCH, |_| false).await;
+    let proxy_url = start_proxy(upstream, QUICK_BATCH, HoldRule::Nothing).await;
     let received = Received::default();
 
     let first = received.fetch(format!("{proxy_url}/api/search?q=ban&delay=700"));
@@ -136,7 +148,7 @@ async fn slow_response_body_keeps_its_place() {
             });
         }
     });
-    let proxy_url = start_proxy(upstream, QUICK_BATCH, |_| false).await;
+    let proxy_url = start_proxy(upstream, QUICK_BATCH, HoldRule::Nothing).await;
     let received = Received::default();
 
     let first = received.fetch(format!("{proxy_url}/api/slow"));
@@ -163,7 +175,7 @@ async fn unscheduled_requests_skip_the_batch() {
             }),
         )
         .route("/api/accept", any(|| async { "accept" }));
-    let proxy_url = start_proxy(start_upstream(router).await, SLOW_BATCH, |_| true).await;
+    let proxy_url = start_proxy(start_upstream(router).await, SLOW_BATCH, HoldRule::Nothing).await;
     let started_at = Instant::now();
 
     for (method, path, accept) in [
@@ -187,7 +199,7 @@ async fn unscheduled_requests_skip_the_batch() {
 #[tokio::test]
 async fn cancelled_client_does_not_block_the_batch() {
     let upstream = start_upstream(search_router()).await;
-    let proxy_url = start_proxy(upstream, QUICK_BATCH, |_| false).await;
+    let proxy_url = start_proxy(upstream, QUICK_BATCH, HoldRule::Nothing).await;
     let received = Received::default();
     let started_at = Instant::now();
 
@@ -200,4 +212,68 @@ async fn cancelled_client_does_not_block_the_batch() {
 
     assert_eq!(received.bodies(), ["bandung"]);
     assert!(started_at.elapsed() < LONG);
+}
+
+async fn search_with_seed(words: &[&str], seed: u64) -> Vec<String> {
+    let upstream = start_upstream(search_router()).await;
+    let proxy_url = start_proxy(upstream, QUICK_BATCH, HoldRule::Seed(seed)).await;
+    let received = Received::default();
+
+    let mut requests = Vec::new();
+    for word in words {
+        requests.push(received.fetch(format!("{proxy_url}/api/search?q={word}")));
+        sleep(Duration::from_millis(60)).await;
+    }
+    for request in requests {
+        request.await.unwrap();
+    }
+    received.bodies()
+}
+
+#[tokio::test]
+async fn same_seed_releases_in_the_same_order() {
+    let words = ["b", "ba", "ban", "band", "bandu", "bandun"];
+    let rule = HoldRule::Seed(42);
+    let (held, free): (Vec<&str>, Vec<&str>) = words
+        .iter()
+        .partition(|word| rule.should_hold(&format!("GET /api/search?q={word} #1")));
+    assert!(!held.is_empty() && !free.is_empty());
+    let expected = [free, held].concat();
+
+    let (first, second) = tokio::join!(search_with_seed(&words, 42), search_with_seed(&words, 42));
+
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
+}
+
+#[tokio::test]
+async fn plan_holds_only_the_listed_occurrence() {
+    let upstream = start_upstream(search_router()).await;
+    let hold = hold_plan(&["GET /api/search?q=ban #2"]);
+    let proxy_url = start_proxy(upstream, QUICK_BATCH, hold).await;
+    let received = Received::default();
+
+    let mut requests = Vec::new();
+    for word in ["ban", "x", "ban", "y"] {
+        requests.push(received.fetch(format!("{proxy_url}/api/search?q={word}")));
+        sleep(Duration::from_millis(60)).await;
+    }
+    for request in requests {
+        request.await.unwrap();
+    }
+
+    assert_eq!(received.bodies(), ["ban", "x", "y", "ban"]);
+}
+
+#[test]
+fn replay_fails_when_the_plan_is_missing() {
+    let output = Command::new(env!("CARGO_BIN_EXE_salip"))
+        .args(["replay", "--target", "http://127.0.0.1:1", "--port", "0"])
+        .args(["--plan", "missing-plan.json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("could not read plan missing-plan.json"));
 }
