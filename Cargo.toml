@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Local reverse proxy that finds front-end bugs caused by out-of-order API responses"
 license = "MIT"
+repository = "https://github.com/LewzzJrs/salip"
 
 [dependencies]
 anyhow = "1.0.105"
